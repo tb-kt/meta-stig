@@ -1,0 +1,5 @@
+# Members of group sudo administer the system with their own password (V-260542,
+# V-260558, V-260559).
+%sudo ALL=(ALL:ALL) ALL
+# V-260649
+Defaults logfile="/var/log/sudo.log"

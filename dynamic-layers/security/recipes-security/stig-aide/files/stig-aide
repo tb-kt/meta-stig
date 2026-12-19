@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# stig-aide init:  create the reference database (first boot, or after an update)
+# stig-aide check: compare the system with it and tell the administrator
+set -u
+umask 077
+conf=/etc/aide/aide.conf
+db=/var/lib/aide/aide.db.gz
+new=/var/lib/aide/aide.db.new.gz
+mail_to=root
+[ -r /etc/default/aide ] && . /etc/default/aide
+
+case "${1:-}" in
+init)
+    mkdir -p "${db%/*}" || exit 1
+    aide --config="$conf" --init || exit 1
+    mv "$new" "$db"
+    ;;
+check)
+    report=$(aide --config="$conf" --check 2>&1)
+    status=$?
+    [ $status -eq 0 ] && { echo "AIDE: no changes"; exit 0; }
+    # 1-7: files added, removed or changed. 14 and up: aide itself failed.
+    echo "$report"
+    echo "$report" | logger -t aide -p authpriv.alert
+    if [ -x /usr/lib/sendmail ]; then
+        { printf 'To: %s\nSubject: AIDE report for %s\n\n' "$mail_to" "$(uname -n)"; echo "$report"; } |
+            /usr/lib/sendmail -t
+    fi
+    exit $status
+    ;;
+*)
+    echo "usage: $0 init|check" >&2
+    exit 2
+    ;;
+esac

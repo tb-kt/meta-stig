@@ -1,0 +1,8 @@
+[Unit]
+Description=Copy the audit trail to external storage (V-260587)
+After=local-fs.target remote-fs.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/stig-audit-offload
+ExecStart=/usr/sbin/stig-audit-offload

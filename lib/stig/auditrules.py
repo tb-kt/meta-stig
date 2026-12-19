@@ -1,0 +1,174 @@
+#
+# SPDX-License-Identifier: MIT
+#
+"""Generate the STIG audit rules (V-260604 .. V-260649) for a given rootfs.
+
+The rules cannot be a static file:
+
+* auditctl stops at the first rule it cannot load, so a single syscall that does
+  not exist on the target (aarch64 has no chmod, open, unlink, ...) or a b64 rule
+  on a 32-bit CPU silently drops every rule after it.
+* Commands are often update-alternatives symlinks (/usr/bin/passwd ->
+  passwd.shadow). The kernel matches the inode of the watched path, so the rule
+  has to name the real binary.
+* Two names for one binary (modprobe and kmod, sudoedit and sudo) give duplicate
+  rules, which the kernel rejects.
+"""
+
+USER = '-F auid>=1000 -F auid!=unset'
+
+# (rule id, command, key)
+COMMANDS = [
+    ('V-260604', 'apparmor_parser', 'perm_chng'),
+    ('V-260605', 'chacl', 'perm_chng'),
+    ('V-260606', 'chage', 'privileged-chage'),
+    ('V-260607', 'chcon', 'perm_chng'),
+    ('V-260608', 'chfn', 'privileged-chfn'),
+    ('V-260609', 'chsh', 'priv_cmd'),
+    ('V-260610', 'crontab', 'privileged-crontab'),
+    ('V-260611', 'fdisk', 'fdisk'),
+    ('V-260612', 'gpasswd', 'privileged-gpasswd'),
+    ('V-260613', 'kmod', 'modules'),
+    ('V-260614', 'modprobe', 'modules'),
+    ('V-260615', 'mount', 'privileged-mount'),
+    ('V-260616', 'newgrp', 'priv_cmd'),
+    ('V-260617', 'pam_timestamp_check', 'privileged-pam_timestamp_check'),
+    ('V-260618', 'passwd', 'privileged-passwd'),
+    ('V-260619', 'setfacl', 'perm_chng'),
+    ('V-260620', 'ssh-agent', 'privileged-ssh'),
+    ('V-260621', 'ssh-keysign', 'privileged-ssh'),
+    ('V-260622', 'su', 'privileged-priv_change'),
+    ('V-260623', 'sudo', 'priv_cmd'),
+    ('V-260624', 'sudoedit', 'priv_cmd'),
+    ('V-260625', 'umount', 'privileged-umount'),
+    ('V-260626', 'unix_update', 'privileged-unix-update'),
+    ('V-260627', 'usermod', 'privileged-usermod'),
+]
+
+# The STIG asks for these to be recorded for every user, root included.
+ALL_USERS = ('fdisk', 'kmod', 'modprobe')
+
+# (rule id, path, key)
+WATCHES = [
+    ('V-260628', '/etc/group', 'usergroup_modification'),
+    ('V-260629', '/etc/gshadow', 'usergroup_modification'),
+    ('V-260630', '/etc/security/opasswd', 'usergroup_modification'),
+    ('V-260631', '/etc/passwd', 'usergroup_modification'),
+    ('V-260632', '/etc/shadow', 'usergroup_modification'),
+    ('V-260640', '/var/log/journal', 'systemd_journal'),
+    ('V-260641', '/var/log/btmp', 'logins'),
+    ('V-260642', '/var/log/wtmp', 'logins'),
+    ('V-260643', '/var/run/utmp', 'logins'),
+    ('V-260644', '/var/log/faillog', 'logins'),
+    ('V-260645', '/var/log/lastlog', 'logins'),
+    ('V-260646', '/etc/sudoers', 'privilege_modification'),
+    ('V-260647', '/etc/sudoers.d', 'privilege_modification'),
+    ('V-260649', '/var/log/sudo.log', 'maintenance'),
+]
+
+# (rule id, syscalls, list of extra filters, key). Syscalls beyond those named in
+# the STIG are the variants libc really uses: the *32/*64 calls on 32-bit CPUs and
+# renameat2 on architectures without rename.
+SYSCALLS = [
+    ('V-260633', 'chmod fchmod fchmodat', [USER], 'perm_chng'),
+    ('V-260634', 'chown fchown fchownat lchown chown32 fchown32 lchown32', [USER], 'perm_chng'),
+    ('V-260635', 'creat open openat open_by_handle_at truncate ftruncate truncate64 ftruncate64',
+     ['-F exit=-EPERM ' + USER, '-F exit=-EACCES ' + USER], 'perm_access'),
+    ('V-260636', 'delete_module', [USER], 'module_chng'),
+    ('V-260637', 'init_module finit_module', [USER], 'module_chng'),
+    ('V-260638', 'setxattr fsetxattr lsetxattr removexattr fremovexattr lremovexattr',
+     [USER, '-F auid=0'], 'perm_mod'),
+    ('V-260639', 'unlink unlinkat rename renameat renameat2 rmdir', [USER], 'delete'),
+    ('V-260648', 'execve', ['-C uid!=euid -F euid=0', '-C gid!=egid -F egid=0'], 'execpriv'),
+]
+
+ONLY_32BIT = {'chown32', 'fchown32', 'lchown32', 'truncate64', 'ftruncate64'}
+# Syscalls the "generic" table (aarch64, riscv64, loongarch64) never had.
+NOT_GENERIC = {'chmod', 'chown', 'lchown', 'creat', 'open', 'unlink', 'rename', 'rmdir'} | ONLY_32BIT
+
+
+def abis(target_arch):
+    """Return [(auditctl arch, unavailable syscalls)] for an OE TARGET_ARCH."""
+    if target_arch == 'aarch64':
+        return [('b32', set()), ('b64', NOT_GENERIC)]
+    if target_arch == 'x86_64':
+        return [('b32', set()), ('b64', ONLY_32BIT)]
+    if target_arch.startswith('arm') or target_arch in ('i386', 'i486', 'i586', 'i686'):
+        return [('b32', set())]
+    if target_arch in ('riscv64', 'loongarch64'):
+        return [('b64', NOT_GENERIC)]
+    if target_arch in ('powerpc64', 'powerpc64le'):
+        return [('b64', ONLY_32BIT)]
+    return None
+
+
+def generate(target_arch, find_command, parent_exists):
+    """Return the text of stig.rules.
+
+    find_command(name) returns the real path of a command in the rootfs, or None.
+    parent_exists(path) tells whether the directory holding a watched file exists.
+    """
+    out = ['## Generated by meta-stig for %s. Do not edit: one rule that fails to' % target_arch,
+           '## load makes auditctl skip all the following ones.', '']
+
+    seen = {}
+    for vid, name, key in COMMANDS:
+        path = find_command(name)
+        if not path:
+            out += ['# %s NOT-APPLICABLE %s is not installed' % (vid, name), '']
+            continue
+        if path in seen:
+            out += ['# %s COVERED-BY %s %s is %s' % (vid, seen[path], name, path), '']
+            continue
+        seen[path] = vid
+        out.append('# %s %s' % (vid, name))
+        if name in ALL_USERS:
+            out.append('-w %s -p x -k %s' % (path, key))
+        else:
+            out.append('-a always,exit -F path=%s -F perm=x %s -k %s' % (path, USER, key))
+        out.append('')
+
+    for vid, path, key in WATCHES:
+        if not parent_exists(path):
+            out += ['# %s NOT-APPLICABLE no directory for %s' % (vid, path), '']
+            continue
+        out += ['# %s %s' % (vid, path), '-w %s -p wa -k %s' % (path, key), '']
+
+    arch_list = abis(target_arch)
+    for vid, calls, filters, key in SYSCALLS:
+        if arch_list is None:
+            out += ['# %s NOT-APPLICABLE no syscall table for %s' % (vid, target_arch), '']
+            continue
+        out.append('# %s %s' % (vid, calls.split()[0]))
+        for arch, missing in arch_list:
+            names = ','.join(c for c in calls.split() if c not in missing)
+            for f in filters:
+                out.append('-a always,exit -F arch=%s -S %s %s -k %s' % (arch, names, f, key))
+        out.append('')
+    return '\n'.join(out)
+
+
+def merge(files):
+    """Merge rule files the way augenrules does.
+
+    Shipping the merged audit.rules lets a read-only /etc load it unchanged.
+    """
+    last = {'-D': '', '-b': '', '-f': '', '-e': ''}
+    rest = []
+    for text in files:
+        for line in text.splitlines():
+            s = line.strip()
+            if not line or s.startswith('#'):
+                continue
+            if s.startswith('-e'):
+                last['-e'] = line
+            elif s == '-D':
+                last['-D'] = line
+            elif s.startswith('-f'):
+                last['-f'] = line
+            elif s.startswith('-b'):
+                last['-b'] = line
+            else:
+                rest.append(line)
+    return '\n'.join(['## This file is automatically generated from /etc/audit/rules.d',
+                      last['-D'], last['-b'], last['-f']] + rest + [last['-e']]) + '\n'

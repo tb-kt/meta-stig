@@ -1,0 +1,10 @@
+[Unit]
+Description=Check file integrity with AIDE (V-260583, V-260584)
+ConditionPathExists=/var/lib/aide/aide.db.gz
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=infinity
+ExecStart=/usr/sbin/stig-aide check
