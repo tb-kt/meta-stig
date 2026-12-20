@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily file integrity check (V-260585)
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

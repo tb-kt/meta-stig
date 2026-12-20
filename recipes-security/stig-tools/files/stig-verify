@@ -1,0 +1,340 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+#
+# Check a running system against the Canonical Ubuntu 22.04 LTS STIG V2R1, as
+# adapted to Yocto by meta-stig. Read-only: nothing is changed.
+#
+#   stig-verify [-q] [V-260xxx ...]     -q: only print what needs attention
+#
+# PASS    the rule is met
+# FAIL    open finding
+# N/A     the rule covers something that is not in this image
+# MANUAL  cannot be decided by a script
+#
+# Exit status: 0 no FAIL, 1 at least one FAIL, 2 usage or not root.
+
+quiet=0
+[ "$1" = "-q" ] && { quiet=1; shift; }
+case "$1" in -*) echo "usage: $0 [-q] [V-260xxx ...]" >&2; exit 2 ;; esac
+[ "$(id -u)" = 0 ] || { echo "$0: must be run as root" >&2; exit 2; }
+only=" $* "
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+n_PASS=0 n_FAIL=0 n_NA=0 n_MANUAL=0
+report() {  # id status text
+    case "$only" in "  "|*" $1 "*) ;; *) return ;; esac
+    case "$2" in
+        PASS) n_PASS=$((n_PASS + 1)) ;;
+        FAIL) n_FAIL=$((n_FAIL + 1)) ;;
+        N/A) n_NA=$((n_NA + 1)) ;;
+        MANUAL) n_MANUAL=$((n_MANUAL + 1)) ;;
+    esac
+    case "$quiet$2" in 1PASS|1N/A) return ;; esac
+    printf '%s  %-6s  %s\n' "$1" "$2" "$3"
+}
+# check id text command...: PASS if the command succeeds
+check() { _id=$1 _t=$2; shift 2; if "$@" >/dev/null 2>&1; then report "$_id" PASS "$_t"; else report "$_id" FAIL "$_t"; fi; }
+have() { command -v "$1" >/dev/null 2>&1; }
+booted() { [ -d /run/systemd/system ]; }
+# is id text actual expected
+is() { if [ "$3" = "$4" ]; then report "$1" PASS "$2 = $3"; else report "$1" FAIL "$2 is '$3', expected '$4'"; fi; }
+sysctl_is() { is "$1" "$2" "$(cat "/proc/sys/$(echo "$2" | tr . /)" 2>/dev/null)" "$3"; }
+# value file key: last active "key = value" / "key value"
+value() { sed -n "s/^[[:space:]]*$2[[:space:]]*=\{0,1\}[[:space:]]*//p" "$1" 2>/dev/null | tail -n 1; }
+conf_is() { is "$1" "$2: $3" "$(value "$2" "$3")" "$4"; }
+# perm id path max-mode owner group
+perm() {
+    [ -e "$2" ] || { report "$1" N/A "$2 does not exist"; return; }
+    _s=$(stat -L -c '%a %U %G' "$2"); _m=${_s%% *}
+    if [ $((0$_m & ~0$3 & 07777)) -eq 0 ] && [ "${_s#* }" = "$4 $5" ]; then
+        report "$1" PASS "$2 is $_s"
+    else
+        report "$1" FAIL "$2 is $_s, expected $3 or stricter, $4 $5"
+    fi
+}
+none() { if [ -z "$3" ]; then report "$1" PASS "$2"; else report "$1" FAIL "$2: $(echo $3 | cut -c 1-160)"; fi; }
+service() {
+    if ! booted; then report "$1" MANUAL "$2: system is not booted with systemd"
+    elif systemctl is-active -q "$2"; then report "$1" PASS "$2 is active"
+    else report "$1" FAIL "$2 is not active"; fi
+}
+grep_in() { check "$1" "$2" grep -rEq "$3" $4; }
+
+cmd_dirs=$(for d in /bin /sbin /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin; do readlink -f $d; done | sort -u | while read -r d; do [ -d "$d" ] && echo "$d"; done)
+lib_dirs=$(for d in /lib /lib32 /lib64 /usr/lib /usr/lib32 /usr/lib64; do readlink -f $d; done | sort -u | while read -r d; do [ -d "$d" ] && echo "$d"; done)
+
+# --- boot and kernel --------------------------------------------------------
+is V-260469 "ctrl-alt-del.target" "$(readlink /etc/systemd/system/ctrl-alt-del.target)" /dev/null
+if [ -d /boot/grub ] || [ -d /boot/EFI ]; then
+    check V-260470 "GRUB asks for a password" grep -rq password_pbkdf2 /boot
+else
+    report V-260470 MANUAL "no GRUB: check that the boot loader console is locked"
+fi
+if [ -r /proc/cmdline ]; then check V-260471 "audit=1 on the kernel command line" grep -qw audit=1 /proc/cmdline; fi
+sysctl_is V-260472 kernel.dmesg_restrict 1
+if [ "$(readlink /etc/systemd/system/kdump.service)" = /dev/null ] && [ "$(cat /proc/sys/kernel/core_pattern)" = "|/bin/false" ]; then
+    report V-260473 PASS "kdump masked, core dumps discarded"
+else
+    report V-260473 FAIL "kdump.service not masked or kernel.core_pattern not '|/bin/false'"
+fi
+sysctl_is V-260474 kernel.randomize_va_space 2
+case "$(uname -m)" in
+    x86_64|i?86) check V-260475 "CPU supports NX" grep -qw nx /proc/cpuinfo ;;
+    aarch64|armv7*|armv8*) report V-260475 PASS "execute-never is part of the architecture" ;;
+    *) report V-260475 MANUAL "check that the CPU and kernel support non-executable memory" ;;
+esac
+sysctl_is V-260522 net.ipv4.tcp_syncookies 1
+grep_in V-260540 "usb-storage is disabled" '^install usb-storage /bin/false' /etc/modprobe.d
+if [ -n "$(ls -d /sys/class/net/*/wireless /sys/class/net/*/phy80211 2>/dev/null)" ]; then
+    report V-260541 FAIL "wireless interface present: $(ls -d /sys/class/net/*/wireless /sys/class/net/*/phy80211 2>/dev/null | cut -d/ -f5 | sort -u | tr '\n' ' ')"
+else
+    report V-260541 PASS "no wireless interface"
+fi
+is V-260650 "crypto.fips_enabled" "$(cat /proc/sys/crypto/fips_enabled 2>/dev/null || echo 0)" 1
+
+# --- packages ----------------------------------------------------------------
+if have apt-get; then
+    check V-260476 "APT rejects unsigned packages" sh -c '! apt-config dump | grep -i AllowUnauthenticated | grep -qiE "\"(true|yes|1)\""'
+    grep_in V-260477 "APT removes unused packages" 'Remove-Unused-Dependencies "true"' /etc/apt/apt.conf.d
+else
+    report V-260476 N/A "APT is not installed"; report V-260477 N/A "APT is not installed"
+fi
+check V-260478 "pam_pwquality is installed" sh -c 'ls /lib/security/pam_pwquality.so /usr/lib/security/pam_pwquality.so /lib64/security/pam_pwquality.so /usr/lib64/security/pam_pwquality.so 2>/dev/null | grep -q .'
+check V-260479 "chrony is installed" have chronyd
+check V-260480 "systemd-timesyncd is absent" test ! -e /usr/lib/systemd/systemd-timesyncd -a ! -e /lib/systemd/systemd-timesyncd
+check V-260481 "ntpd is absent" sh -c '! command -v ntpd'
+check V-260482 "rshd/rlogind are absent" sh -c '! command -v rshd && ! command -v in.rshd && ! command -v rlogind && ! command -v in.rlogind'
+check V-260483 "telnetd is absent" sh -c '! command -v telnetd && ! command -v in.telnetd'
+if grep -qs '^CRYPT-' /sys/class/block/dm-*/dm/uuid; then report V-260484 MANUAL "dm-crypt is in use: confirm that it covers all data at rest"
+else report V-260484 FAIL "no encrypted block device is active"; fi
+
+# --- permissions -------------------------------------------------------------
+none V-260485 "command directories 755 or stricter" "$(find $cmd_dirs -xdev -type d -perm /022)"
+none V-260486 "commands 755 or stricter" "$(find $cmd_dirs -xdev -type f -perm /022)"
+none V-260487 "libraries 755 or stricter" "$(find $lib_dirs -xdev -type f -name '*.so*' -perm /022)"
+perm V-260488 /var/log 755 root syslog
+none V-260489 "log files 640 or stricter" "$(find /var/log/ -xdev -type f -perm /137 ! -name '*[bw]tmp' ! -name '*lastlog')"
+none V-260490 "journal directories 2640, files 640 or stricter" "$(find /run/log/journal /var/log/journal -type d -perm /5137 2>/dev/null; find /run/log/journal /var/log/journal -type f -perm /7137 2>/dev/null)"
+if [ -e /var/log/syslog ]; then
+    _s=$(stat -c %a /var/log/syslog); if [ $((0$_s & 0137)) -eq 0 ]; then report V-260491 PASS "/var/log/syslog is $_s"; else report V-260491 FAIL "/var/log/syslog is $_s"; fi
+    is V-260510 "owner of /var/log/syslog" "$(stat -c %U /var/log/syslog)" syslog
+    is V-260511 "group of /var/log/syslog" "$(stat -c %G /var/log/syslog)" adm
+else
+    for i in V-260491 V-260510 V-260511; do report $i FAIL "/var/log/syslog does not exist"; done
+fi
+tools=$(for t in auditctl auditd ausearch aureport autrace augenrules; do p=$(command -v $t) && readlink -f "$p"; done)
+if [ -n "$tools" ]; then
+    none V-260492 "audit tools 755 or stricter" "$(find $tools -perm /022)"
+    none V-260507 "audit tools owned by root" "$(find $tools ! -user root)"
+else
+    report V-260492 FAIL "audit tools are missing"; report V-260507 FAIL "audit tools are missing"
+fi
+none V-260493 "command directories owned by root" "$(find $cmd_dirs -xdev -type d ! -user root)"
+none V-260494 "command directories group-owned by root" "$(find $cmd_dirs -xdev -type d ! -group root)"
+none V-260495 "commands owned by a system account" "$(find $cmd_dirs -xdev -type f -uid +999)"
+none V-260496 "commands group-owned by a system account" "$(find $cmd_dirs -xdev -type f -gid +999)"
+none V-260497 "library directories owned by root" "$(find $lib_dirs -xdev -type d ! -user root)"
+none V-260498 "library directories group-owned by root" "$(find $lib_dirs -xdev -type d ! -group root)"
+none V-260499 "libraries owned by root" "$(find $lib_dirs -xdev -type f -name '*.so*' ! -user root)"
+none V-260500 "libraries group-owned by root" "$(find $lib_dirs -xdev -type f -name '*.so*' ! -group root)"
+none V-260501 "journal directories owned by root" "$(find /run/log/journal /var/log/journal -type d ! -user root 2>/dev/null)"
+none V-260502 "journal directories group-owned by systemd-journal" "$(find /run/log/journal /var/log/journal -type d ! -group systemd-journal 2>/dev/null)"
+none V-260503 "journal files owned by root" "$(find /run/log/journal /var/log/journal -type f ! -user root 2>/dev/null)"
+none V-260504 "journal files group-owned by systemd-journal" "$(find /run/log/journal /var/log/journal -type f ! -group systemd-journal 2>/dev/null)"
+for i in V-260505 V-260506 V-260512; do perm $i "$(command -v journalctl)" 740 root root; done
+is V-260508 "owner of /var/log" "$(stat -L -c %U /var/log)" root
+is V-260509 "group of /var/log" "$(stat -L -c %G /var/log)" syslog
+none V-260513 "world-writable directories have the sticky bit" "$(find / \( -path /proc -o -path /sys -o -path /dev \) -prune -o -type d -perm -002 ! -perm -1000 -print 2>/dev/null)"
+
+# --- network ------------------------------------------------------------------
+check V-260514 "ufw is installed" have ufw
+# "ufw status" also says active if the kernel refused a part of the rules
+ufw_status=$(ufw status 2>&1 | head -n 1)
+ufw_service=$(systemctl is-active ufw 2>/dev/null)
+if [ "$ufw_status" != "Status: active" ]; then ufw_error="ufw: $ufw_status"
+elif [ "$ufw_service" != active ]; then ufw_error="ufw.service is ${ufw_service:-not running}, see journalctl -u ufw"
+else
+    ufw_error=
+    for c in iptables:ufw ip6tables:ufw6; do
+        ${c%:*} -S "${c#*:}-before-input" 2>/dev/null | grep -q conntrack || ufw_error="rules are not loaded in ${c%:*}"
+    done
+fi
+for i in V-260515 V-260516; do
+    if [ -z "$ufw_error" ]; then report $i PASS "ufw is active and its rules are loaded"
+    else report $i FAIL "$ufw_error"; fi
+done
+check V-260517 "ufw rate-limits SSH" grep -q '^### tuple ### limit tcp 22 ' /etc/ufw/user.rules
+is V-260518 "ufw default input policy" "$(value /etc/default/ufw DEFAULT_INPUT_POLICY | tr -d '"')" DROP
+chrony_conf=/etc/chrony.conf; [ -e $chrony_conf ] || chrony_conf=/etc/chrony/chrony.conf
+grep_in V-260519 "chrony has a time server with maxpoll 16" '^server .* iburst maxpoll 16' $chrony_conf
+grep_in V-260520 "chrony steps the clock" '^makestep 1 1$' $chrony_conf
+is V-260521 "time zone" "$(date +%Z%z | sed 's/^Universal\|^UCT/UTC/')" UTC+0000
+
+# --- SSH ----------------------------------------------------------------------
+check V-260523 "sshd is installed" have sshd
+if booted && { systemctl is-active -q sshd.socket || systemctl is-active -q sshd.service; }; then report V-260524 PASS "sshd accepts connections"
+elif booted; then report V-260524 FAIL "neither sshd.socket nor sshd.service is active"
+else report V-260524 MANUAL "system is not booted with systemd"; fi
+sshd_conf=/etc/ssh/sshd_config; grep -qs sshd_config_readonly /etc/default/ssh && sshd_conf=/etc/ssh/sshd_config_readonly
+sshd_t=$(sshd -T -f $sshd_conf 2>&1) || sshd_t="sshd -T failed: $sshd_t"
+ssh_is() { is "$1" "sshd $2" "$(echo "$sshd_t" | sed -n "s/^$2 //p")" "$3"; }
+if cmp -s /usr/share/stig/banner /etc/issue.net && cmp -s /usr/share/stig/banner /etc/issue && echo "$sshd_t" | grep -q '^banner /etc/issue.net'; then
+    report V-260525 PASS "logon banner for console and SSH"
+else report V-260525 FAIL "logon banner missing or changed"; fi
+if echo "$sshd_t" | grep -q '^permitemptypasswords no' && echo "$sshd_t" | grep -q '^permituserenvironment no'; then
+    report V-260526 PASS "no empty passwords or user environment over SSH"
+else report V-260526 FAIL "sshd accepts empty passwords or user environment"; fi
+ssh_is V-260527 clientalivecountmax 1
+ssh_is V-260528 clientaliveinterval 600
+ssh_is V-260529 x11forwarding no
+ssh_is V-260530 x11uselocalhost yes
+ssh_is V-260531 ciphers aes256-ctr,aes256-gcm@openssh.com,aes192-ctr,aes128-ctr,aes128-gcm@openssh.com
+ssh_is V-260532 macs hmac-sha2-512,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha2-256-etm@openssh.com
+ssh_is V-260533 kexalgorithms ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group-exchange-sha256
+ssh_is V-260534 usepam yes
+
+# --- desktop ------------------------------------------------------------------
+if have gdm || have gnome-shell; then
+    for r in 'V-260535 banner-message-enable=true' 'V-260536 banner-message-text=' 'V-260537 lock-enabled=true' \
+             'V-260538 idle-delay=uint32.900' 'V-260539 logout='; do
+        grep_in "${r%% *}" "dconf: ${r#* }" "^${r#* }" /etc/dconf/db
+    done
+else
+    for i in V-260535 V-260536 V-260537 V-260538 V-260539; do report $i N/A "GDM/GNOME is not installed"; done
+    have weston && report V-260538 MANUAL "Weston: check locking and idle-time in weston.ini"
+fi
+
+# --- accounts -----------------------------------------------------------------
+case "$(sed -n 's/^root:\([^:]*\):.*/\1/p' /etc/shadow)" in
+    '!'*|'*'*) report V-260542 PASS "root password is locked" ;;
+    *) report V-260542 FAIL "root can log in with a password" ;;
+esac
+none V-260543 "user ids are unique" "$(cut -d: -f3 /etc/passwd | sort | uniq -d)"
+conf_is V-260545 /etc/login.defs PASS_MIN_DAYS 1
+conf_is V-260546 /etc/login.defs PASS_MAX_DAYS 60
+conf_is V-260547 /etc/default/useradd INACTIVE 35
+report V-260548 MANUAL "temporary accounts need an expiry date: stig-temp-account <user>"
+f=/etc/security/faillock.conf
+if grep -q 'pam_faillock.so authfail' /etc/pam.d/common-auth && [ "$(value $f deny)/$(value $f fail_interval)/$(value $f unlock_time)" = 3/900/0 ] &&
+   grep -q '^audit$' $f && grep -q '^silent$' $f; then report V-260549 PASS "accounts lock after three failures"
+else report V-260549 FAIL "pam_faillock is not set up"; fi
+grep_in V-260550 "four second logon delay" '^auth[[:space:]]+required[[:space:]]+pam_faildelay.so delay=4000000' /etc/pam.d/common-auth
+grep_in V-260551 "last logon is displayed" '^session[[:space:]]+required[[:space:]]+pam_lastlog.so showfailed' /etc/pam.d/login
+grep_in V-260552 "ten sessions per account" '^\* hard maxlogins 10$' "/etc/security/limits.conf /etc/security/limits.d"
+check V-260553 "vlock is installed" have vlock
+grep_in V-260554 "TMOUT=900" '^TMOUT=900$' /etc/profile.d
+_f=$(grep -sE '^[[:space:]]*umask[[:space:]]+[0-7]+' /etc/profile /etc/bashrc /etc/bash.bashrc /etc/profile.d/*.sh \
+    /etc/skel/.* /root/.* /home/*/.* /home/root/.* | grep -vE 'umask[[:space:]]+0*77([^0-7]|$)' | cut -d: -f1 | sort -u | tr '\n' ' ')
+if [ "$(value /etc/login.defs UMASK)" != 077 ]; then report V-260555 FAIL "UMASK is not 077 in /etc/login.defs"
+elif [ -n "$_f" ]; then report V-260555 FAIL "umask is not 077 in $_f"
+else report V-260555 PASS "umask 077"; fi
+check V-260556 "apparmor is installed" have apparmor_parser
+if grep -qs Y /sys/module/apparmor/parameters/enabled; then report V-260557 PASS "AppArmor is enabled"
+else report V-260557 FAIL "AppArmor is not enabled in the kernel"; fi
+none V-260558 "sudo always asks for a password" "$(grep -rhE '^[^#]*(NOPASSWD|!authenticate)' /etc/sudoers /etc/sudoers.d)"
+report V-260559 MANUAL "confirm the members of group sudo: $(getent group sudo | cut -d: -f4)"
+
+f=/etc/security/pwquality.conf
+conf_is V-260560 $f ucredit -1
+conf_is V-260561 $f lcredit -1
+conf_is V-260562 $f dcredit -1
+conf_is V-260563 $f ocredit -1
+conf_is V-260564 $f dictcheck 1
+conf_is V-260565 $f minlen 15
+conf_is V-260566 $f difok 8
+if [ "$(value $f enforcing)" = 1 ] && grep -qE '^password[[:space:]]+requisite[[:space:]]+pam_pwquality.so retry=[1-3]' /etc/pam.d/common-password; then
+    report V-260567 PASS "pam_pwquality is enforced"
+else report V-260567 FAIL "pam_pwquality is not enforced"; fi
+grep_in V-260569 "SHA-512 password storage with history" '^password.*pam_unix.so.*sha512 shadow remember=5' /etc/pam.d/common-password
+none V-260570 "no PAM service accepts empty passwords" "$(grep -rhE '^[^#]*nullok' /etc/pam.d)"
+none V-260571 "no account has an empty password" "$(awk -F: '$2 == "" {print $1}' /etc/shadow)"
+conf_is V-260572 /etc/login.defs ENCRYPT_METHOD SHA512
+
+# --- smart cards and PKI -------------------------------------------------------
+f=/etc/pam_pkcs11/pam_pkcs11.conf
+if [ -e $f ]; then
+    report V-260573 PASS "pam_pkcs11 is installed"
+    check V-260574 "opensc is installed" have opensc-tool
+    if grep -q '^auth.*pam_pkcs11.so' /etc/pam.d/common-auth && echo "$sshd_t" | grep -q '^pubkeyauthentication yes'; then report V-260575 PASS "smart card logon is configured"
+    else report V-260575 FAIL "smart card logon is not configured"; fi
+    grep_in V-260576 "OCSP checks" '^[[:space:]]*cert_policy.*ocsp_on' $f
+    grep_in V-260577 "CA path validation" '^[[:space:]]*cert_policy.*ca' $f
+    grep_in V-260578 "revocation data cache" '^[[:space:]]*cert_policy.*crl_(auto|offline)' $f
+    grep_in V-260579 "certificate to account mapping" '^[[:space:]]*use_mappers = pwent' $f
+else
+    for i in V-260573 V-260574 V-260575 V-260576 V-260577 V-260578 V-260579; do report $i FAIL "smart card support is not installed (STIG_SMARTCARD)"; done
+fi
+if ls /usr/local/share/ca-certificates/stig-*.crt >/dev/null 2>&1; then report V-260580 PASS "site CA certificates are installed"
+else report V-260580 FAIL "no site CA certificates (STIG_CA_CERTIFICATES)"; fi
+if [ -d /etc/sssd ]; then grep_in V-260581 "cached credentials expire after a day" '^offline_credentials_expiration *= *1$' "/etc/sssd"
+else report V-260581 N/A "sssd is not installed"; fi
+
+# --- file integrity --------------------------------------------------------------
+if have aide; then
+    report V-260582 PASS "AIDE is installed"
+    if [ -s /var/lib/aide/aide.db.gz ]; then report V-260583 PASS "AIDE database exists"; else report V-260583 FAIL "AIDE database is missing: systemctl start stig-aide-init"; fi
+    conf_is V-260584 /etc/default/aide SILENTREPORTS no
+    if booted && systemctl is-active -q stig-aide-check.timer; then report V-260585 PASS "daily AIDE check is scheduled"
+    else report V-260585 FAIL "stig-aide-check.timer is not active"; fi
+    grep_in V-260586 "AIDE covers the audit tools" 'auditctl p\+i\+n\+u\+g\+s\+b\+acl\+xattrs\+sha512' /etc/aide/aide.conf
+else
+    for i in V-260582 V-260583 V-260584 V-260585 V-260586; do report $i FAIL "AIDE is not installed (add meta-security)"; done
+fi
+
+# --- audit -----------------------------------------------------------------------
+if booted && systemctl is-active -q stig-audit-offload.timer; then report V-260587 PASS "weekly audit offload is scheduled"
+else report V-260587 FAIL "audit offload is not configured (STIG_AUDIT_OFFLOAD_DIR)"; fi
+service V-260588 rsyslog.service
+grep_in V-260589 "remote access is logged" '^(auth\.\*,authpriv\.\*|daemon\.\*)' "/etc/rsyslog.conf /etc/rsyslog.d"
+check V-260590 "auditd is installed" have auditd
+service V-260591 auditd.service
+f=/etc/audit/auditd.conf
+if grep -qsiE '^active *= *yes' /etc/audit/plugins.d/au-remote.conf && [ -n "$(value /etc/audit/audisp-remote.conf remote_server)" ]; then
+    report V-260592 PASS "audit records go to $(value /etc/audit/audisp-remote.conf remote_server)"
+else report V-260592 FAIL "no remote audit server (STIG_AUDIT_REMOTE_SERVER)"; fi
+if [ -n "$(value $f action_mail_acct)" ] && [ -x /usr/lib/sendmail ]; then mta=1; else mta=0; fi
+if [ $mta = 1 ]; then report V-260593 PASS "audit failures are mailed to $(value $f action_mail_acct)"
+else report V-260593 FAIL "audit failures cannot be mailed: no /usr/lib/sendmail"; fi
+case "$(value $f disk_full_action)" in
+    HALT) report V-260594 PASS "disk_full_action = HALT" ;;
+    SINGLE|SYSLOG) report V-260594 MANUAL "disk_full_action = $(value $f disk_full_action) has to be documented" ;;
+    *) report V-260594 FAIL "disk_full_action = $(value $f disk_full_action)" ;;
+esac
+case "$(readlink -f /var/log)" in
+    /var/volatile/*) report V-260595 FAIL "/var/log is lost at reboot" ;;
+    *) report V-260595 MANUAL "confirm that /var/log/audit holds a week of records ($(df -h /var/log 2>/dev/null | awk 'NR == 2 {print $4}') free)" ;;
+esac
+if [ "$(value $f space_left)" = 25% ] && [ "$(value $f space_left_action)" = email ] && [ $mta = 1 ]; then report V-260596 PASS "warning mail at 25% free space"
+else report V-260596 FAIL "no warning mail at 25% free space: needs space_left = 25%, space_left_action = email and an MTA"; fi
+l=/var/log/audit/audit.log
+if [ -e $l ]; then
+    perm V-260597 $l 600 root root
+    is V-260598 "owner of $l" "$(stat -c %U $l)" root
+else for i in V-260597 V-260598; do report $i FAIL "$l does not exist"; done; fi
+conf_is V-260599 $f log_group root
+perm V-260600 /var/log/audit 750 root root
+none V-260601 "audit configuration 640 or stricter" "$(find /etc/audit -type f -perm /137)"
+none V-260602 "audit configuration owned by root" "$(find /etc/audit ! -user root)"
+none V-260603 "audit configuration group-owned by root" "$(find /etc/audit ! -group root)"
+
+# V-260604 .. V-260649: stig.rules lists each rule id in a comment, followed by its rules
+rules=/etc/audit/rules.d/stig.rules
+loaded=$(auditctl -l 2>/dev/null | grep -c '^-')
+wanted=$(grep -c '^-[aw]' $rules 2>/dev/null)
+i=260604
+while [ $i -le 260649 ]; do
+    line=$(grep "^# V-$i " $rules 2>/dev/null)
+    case "$line" in
+        "") report V-$i FAIL "not in $rules" ;;
+        *NOT-APPLICABLE*) report V-$i N/A "${line#*NOT-APPLICABLE }" ;;
+        *)
+            if [ "${loaded:-0}" -lt "${wanted:-1}" ]; then report V-$i FAIL "${line#\# V-$i }: only ${loaded:-0} of $wanted audit rules are loaded"
+            else report V-$i PASS "audited: ${line#\# V-$i }"; fi ;;
+    esac
+    i=$((i + 1))
+done
+
+echo
+echo "PASS $n_PASS, FAIL $n_FAIL, N/A $n_NA, MANUAL $n_MANUAL"
+[ $n_FAIL -eq 0 ]

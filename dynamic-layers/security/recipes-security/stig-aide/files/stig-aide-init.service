@@ -1,0 +1,17 @@
+[Unit]
+Description=Create the AIDE reference database (V-260583)
+ConditionPathExists=!/var/lib/aide/aide.db.gz
+# First-boot package scripts and SSH host keys belong in the reference
+After=local-fs.target run-postinsts.service sshdgenkeys.service
+Before=stig-aide-check.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=infinity
+ExecStart=/usr/sbin/stig-aide init
+
+[Install]
+WantedBy=multi-user.target

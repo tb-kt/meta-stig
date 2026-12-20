@@ -1,0 +1,13 @@
+# V-260589: written by rsyslog.d/50-default.conf, not covered by the file of rsyslog
+/var/log/secure
+{
+        rotate 4
+        weekly
+        missingok
+        notifempty
+        compress
+        delaycompress
+        postrotate
+                systemctl kill -s HUP rsyslog.service 2> /dev/null || true
+        endscript
+}

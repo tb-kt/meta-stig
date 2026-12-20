@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# V-260587: copy the audit trail to external storage. Started weekly by
+# stig-audit-offload.timer.
+set -eu
+umask 077
+: "${OFFLOAD_DIR:?not set in /etc/default/stig-audit-offload}"
+# An unmounted mount point would silently fill the root filesystem.
+mountpoint -q "$OFFLOAD_DIR" || { echo "$OFFLOAD_DIR is not mounted" >&2; exit 1; }
+name="audit-$(cat /etc/machine-id)-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+trap 'rm -f "$OFFLOAD_DIR/.$name"' EXIT
+# auditd keeps appending while tar reads; tar reports that with status 1
+tar -czf "$OFFLOAD_DIR/.$name" -C /var/log audit || [ $? -eq 1 ]
+sync
+mv "$OFFLOAD_DIR/.$name" "$OFFLOAD_DIR/$name"
+echo "audit trail stored in $OFFLOAD_DIR/$name"

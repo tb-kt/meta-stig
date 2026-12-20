@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly copy of the audit trail (V-260587)
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

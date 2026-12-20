@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# V-260548: let a temporary account expire after 72 hours.
+set -eu
+[ $# -eq 1 ] || { echo "usage: $0 <user>" >&2; exit 2; }
+id "$1" >/dev/null 2>&1 || { echo "$0: no such user: $1" >&2; exit 1; }
+# chage takes days since 1970, which needs no GNU date
+day=$(($(date +%s) / 86400 + 3))
+chage -E "$day" "$1"
+chage -l "$1" | grep 'Account expires'
